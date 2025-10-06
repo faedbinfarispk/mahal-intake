@@ -1,290 +1,297 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import './styles.css'
-import { supabase } from './supabaseClient'
+import React, { useEffect, useMemo, useState } from 'react'
+import IosGuide from './components/IosGuide.jsx'
+import { compressImage } from './utils/image.js'
+import { enqueue, hasItems, peek, dequeue } from './utils/queue.js'
+import { isIos, isInStandaloneMode } from './utils/platform.js'
+import { sendSubmission } from './utils/sender.js'
 
-const STORAGE_KEYS = {
-  draft: 'mahal_draft_v1',
-  submitted: 'mahal_submitted_v1'
-}
-
-const Steps = {
-  Phone: 'phone',
-  HeadName: 'head_name',
-  Address: 'address',
-  Location: 'location',
-  Photo: 'photo',
-  Review: 'review',
-  Done: 'done'
-}
+const steps = [
+  'phone',
+  'name',
+  'address',
+  'photo',
+  'review'
+]
 
 export default function App() {
-  const [step, setStep] = useState(Steps.Phone)
-  const [messages, setMessages] = useState([])
-  const [phone, setPhone] = useState('')
-  const [headName, setHeadName] = useState('')
-  const [address, setAddress] = useState('')
-  const [coords, setCoords] = useState(null)
-  const [photoFile, setPhotoFile] = useState(null)
-  const [photoPreview, setPhotoPreview] = useState('')
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [currentStep, setCurrentStep] = useState('phone')
+  const [messages, setMessages] = useState([
+    { role: 'system', text: 'ദയവായി നിങ്ങളുടെ മൊബൈൽ നമ്പർ നൽകുക (10 അക്കങ്ങൾ).' }
+  ])
+  const [form, setForm] = useState(() => {
+    const saved = safeRead('mahal_form')
+    return saved || { phone: '', name: '', address: '', photo: null }
+  })
+  const [submitted, setSubmitted] = useState(() => !!safeRead('mahal_submitted'))
+  const [deviceId] = useState(() => ensureDeviceId())
+  const [showIosGuide, setShowIosGuide] = useState(false)
+  const [installHint, setInstallHint] = useState(false)
+  const [syncing, setSyncing] = useState(false)
 
-  const chatRef = useRef(null)
+  const canProceed = useMemo(() => {
+    switch (currentStep) {
+      case 'phone':
+        return /^\d{10}$/.test(form.phone)
+      case 'name':
+        return form.name.trim().length >= 2
+      case 'address':
+        return form.address.trim().length >= 5
+      case 'photo':
+        return !!form.photo
+      case 'review':
+        return true
+      default:
+        return false
+    }
+  }, [currentStep, form])
 
   useEffect(() => {
-    if (localStorage.getItem(STORAGE_KEYS.submitted)) {
-      setStep(Steps.Done)
-      setMessages([
-        { role: 'bot', text: 'ഇതിനകം സമര്‍പ്പിച്ചു. നന്ദി.' }
-      ])
-      return
-    }
+    safeWrite('mahal_form', form)
+  }, [form])
 
-    const saved = localStorage.getItem(STORAGE_KEYS.draft)
-    if (saved) {
-      try {
-        const d = JSON.parse(saved)
-        setPhone(d.phone || '')
-        setHeadName(d.headName || '')
-        setAddress(d.address || '')
-        setCoords(d.coords || null)
-        setPhotoPreview(d.photoPreview || '')
-      } catch {}
+  useEffect(() => {
+    if (submitted) return
+    // If a complete form exists, move to review automatically on reload
+    if (/^\d{10}$/.test(form.phone) && form.name && form.address && form.photo) {
+      setCurrentStep('review')
     }
+  }, [form, submitted])
 
-    setMessages([
-      { role: 'bot', text: 'നിങ്ങളുടെ മൊബൈല്‍ നമ്പര്‍ നല്‍കൂ (10 അക്കം).' }
-    ])
+  useEffect(() => {
+    if (isIos() && !isInStandaloneMode()) {
+      setInstallHint(true)
+    }
   }, [])
 
   useEffect(() => {
-    const draft = { phone, headName, address, coords, photoPreview }
-    localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify(draft))
-  }, [phone, headName, address, coords, photoPreview])
-
-  useEffect(() => {
-    chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages])
-
-  function pushBot(text) {
-    setMessages(m => [...m, { role: 'bot', text }])
-  }
-  function pushMe(text) {
-    setMessages(m => [...m, { role: 'me', text }])
-  }
-
-  function onlyDigits10(v) {
-    return (v || '').replace(/\D/g, '').slice(0, 10)
-  }
-
-  async function handleNext(inputValue) {
-    setError('')
-    if (step === Steps.Phone) {
-      const d = onlyDigits10(inputValue)
-      setPhone(d)
-      if (d.length !== 10) {
-        setError('ദയവായി 10 അക്കമുള്ള നമ്പര്‍ നല്‍കുക')
-        return
-      }
-      pushMe(d)
-      pushBot('വീട്ടുമേധാവിയുടെ പേര് (Head of Household)')
-      setStep(Steps.HeadName)
-      return
+    const onOnline = () => {
+      if (hasItems()) processQueue()
     }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [])
 
-    if (step === Steps.HeadName) {
-      const v = (inputValue || '').trim()
-      if (!v) { setError('പേര് ആവശ്യമാണ്'); return }
-      setHeadName(v)
-      pushMe(v)
-      pushBot('വിലാസം')
-      setStep(Steps.Address)
-      return
-    }
-
-    if (step === Steps.Address) {
-      const v = (inputValue || '').trim()
-      if (!v) { setError('വിലാസം ആവശ്യമാണ്'); return }
-      setAddress(v)
-      pushMe(v)
-      pushBot('ലൊക്കേഷന്‍ ഷെയര്‍ ചെയ്യാമോ? (ഓപ്ഷണല്‍)')
-      setStep(Steps.Location)
-      return
+  function handleNext() {
+    const idx = steps.indexOf(currentStep)
+    if (idx < steps.length - 1) {
+      const next = steps[idx + 1]
+      setCurrentStep(next)
+      const prompt = prompts[next]
+      if (prompt) setMessages(prev => [...prev, { role: 'system', text: prompt }])
     }
   }
 
-  function requestLocation() {
-    if (!navigator.geolocation) {
-      pushBot('ലൊക്കേഷന്‍ ലഭ്യമല്ല. അടുത്തിടത്തെ ഘട്ടത്തിലേക്ക് പോകാം.')
-      setStep(Steps.Photo)
-      pushBot('ദയവായി ഫോട്ടോ അപ്ലോഡ് ചെയ്യുക അല്ലെങ്കിൽ ക്യാമറ ഉപയോഗിക്കുക (അനിവാര്യമാണ്).')
-      return
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude } = pos.coords
-        setCoords({ latitude, longitude })
-        pushMe(`Location OK`)
-        setStep(Steps.Photo)
-        pushBot('ദയവായി ഫോട്ടോ അപ്ലോഡ് ചെയ്യുക അല്ലെങ്കിൽ ക്യാമറ ഉപയോഗിക്കുക (അനിവാര്യമാണ്).')
-      },
-      () => {
-        pushBot('ലൊക്കേഷന്‍ അനുവദിച്ചില്ല. തുടര്‍ന്നു പോകാം.')
-        setStep(Steps.Photo)
-        pushBot('ദയവായി ഫോട്ടോ അപ്ലോഡ് ചെയ്യുക അല്ലെങ്കിൽ ക്യാമറ ഉപയോഗിക്കുക (അനിവാര്യമാണ്).')
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    )
-  }
-
-  function onPhotoSelected(file) {
-    if (!file) return
-    if (!/^image\//.test(file.type)) { setError('ഫോട്ടോ മാത്രം അനുവദനീയം'); return }
-    setError('')
-    compressImage(file, 1280, 0.8).then(({ file: compressed, preview }) => {
-      setPhotoFile(compressed)
-      setPhotoPreview(preview)
-      pushMe('📷 Photo attached')
-      pushBot('സമര്‍പ്പിക്കുന്നതിന് മുമ്പ് പരിശോധിക്കുക')
-      setStep(Steps.Review)
-    }).catch(() => setError('ഫോട്ടോ പ്രോസസ്സ് ചെയ്യുമ്പോള്‍ പിഴവ് സംഭവിച്ചു'))
-  }
-
-  async function compressImage(file, maxDim, quality) {
-    const bitmap = await createImageBitmap(file)
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height))
-    const w = Math.round(bitmap.width * scale)
-    const h = Math.round(bitmap.height * scale)
-    const canvas = document.createElement('canvas')
-    canvas.width = w
-    canvas.height = h
-    const ctx = canvas.getContext('2d')
-    ctx.drawImage(bitmap, 0, 0, w, h)
-    const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', quality))
-    const preview = URL.createObjectURL(blob)
-    return { file: new File([blob], 'photo.jpg', { type: 'image/jpeg' }), preview }
+  function handleEdit(step) {
+    setCurrentStep(step)
   }
 
   async function handleSubmit() {
-    setError('')
-    if (!photoFile) { setError('ഫോട്ടോ ആവശ്യമാണ്'); return }
-    setLoading(true)
-    try {
-      // 1) Upload photo
-      const fileName = `${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`
-      const { data: up, error: upErr } = await supabase.storage.from('photos').upload(fileName, photoFile, { contentType: 'image/jpeg', upsert: false })
-      if (upErr) throw upErr
-
-      const photoUrl = supabase.storage.from('photos').getPublicUrl(up.path).data.publicUrl
-
-      // 2) Insert row
-      const { error: insErr } = await supabase.from('submissions').insert({
-        phone,
-        head_of_household_name: headName,
-        address,
-        latitude: coords?.latitude ?? null,
-        longitude: coords?.longitude ?? null,
-        photo_url: photoUrl
-      })
-      if (insErr) {
-        if (String(insErr.message || '').toLowerCase().includes('duplicate')) {
-          setStep(Steps.Done)
-          setMessages([{ role: 'bot', text: 'ഇതിനകം സമര്‍പ്പിച്ചു. നന്ദി.' }])
-          localStorage.setItem(STORAGE_KEYS.submitted, '1')
-          return
-        }
-        throw insErr
-      }
-
-      localStorage.setItem(STORAGE_KEYS.submitted, '1')
-      setStep(Steps.Done)
-      setMessages([{ role: 'bot', text: 'സമര്‍പ്പിച്ചു. നന്ദി.' }])
-    } catch (e) {
-      setError('സമര്‍പ്പിക്കല്‍ പരാജയപ്പെട്ടു. പിന്നീട് ശ്രമിക്കുക.')
-    } finally {
-      setLoading(false)
+    if (submitted) return
+    // Convert photo File to base64 for storage
+    const photoBase64 = form.photo ? await fileToBase64(form.photo) : null
+    const payload = {
+      phone: form.phone,
+      name: form.name,
+      address: form.address,
+      photoBase64,
+      photoName: form.photo?.name,
+      photoType: form.photo?.type,
+      deviceId,
+      createdAt: new Date().toISOString()
     }
+    enqueue(payload)
+    processQueue()
   }
 
-  function edit(field) {
-    if (field === 'phone') setStep(Steps.Phone)
-    if (field === 'head') setStep(Steps.HeadName)
-    if (field === 'address') setStep(Steps.Address)
-    if (field === 'photo') setStep(Steps.Photo)
+  async function processQueue() {
+    if (syncing) return
+    if (!navigator.onLine) {
+      setMessages(prev => [...prev, { role: 'system', text: 'ഓഫ്‌ലൈൻ ആണ്. ഓൺലൈൻ ആയാൽ സമർപ്പിക്കും.' }])
+      return
+    }
+    const item = peek()
+    if (!item) return
+    try {
+      setSyncing(true)
+      await sendSubmission(item)
+      dequeue()
+      safeWrite('mahal_submission', item)
+      safeWrite('mahal_submitted', true)
+      setSubmitted(true)
+      setMessages(prev => [...prev, { role: 'system', text: 'സമർപ്പിച്ചു. നന്ദി!' }])
+    } catch {
+      setMessages(prev => [...prev, { role: 'system', text: 'സമർപ്പണം പരാജയപ്പെട്ടു. പിന്നീട് വീണ്ടും ശ്രമിക്കും.' }])
+    } finally {
+      setSyncing(false)
+    }
   }
 
   return (
     <div className="app">
-      <div className="header">Mahal Intake</div>
-      <div className="chat" ref={chatRef}>
-        {messages.map((m, i) => (
-          <div key={i} className={`bubble ${m.role === 'bot' ? 'bot' : 'me'}`}>{m.text}</div>
-        ))}
-
-        {step === Steps.Phone && (
-          <div className="inputBar">
-            <input inputMode="numeric" placeholder="10 അക്കം" value={phone} onChange={(e) => setPhone(onlyDigits10(e.target.value))} />
-            <button onClick={() => handleNext(phone)}>Next</button>
-            {error && <div className="error">{error}</div>}
+      <header className="app-header">Mahal Collector {installHint && !submitted ? <button className="secondary" onClick={() => setShowIosGuide(true)}>iOS Install</button> : null}</header>
+      <main className="chat">
+        <div className="messages">
+          {submitted && (
+            <div className="bubble system">ഈ ഉപകരണത്തിൽ സമർപ്പണം പൂർത്തിയായി.</div>
+          )}
+          {messages.map((m, i) => (
+            <div key={i} className={`bubble ${m.role}`}>{m.text}</div>
+          ))}
+          <CurrentInput
+            step={currentStep}
+            form={form}
+            setForm={setForm}
+            setMessages={setMessages}
+          />
+        </div>
+      </main>
+      <footer className="footer">
+        {currentStep !== 'review' && !submitted && (
+          <button className="primary" disabled={!canProceed} onClick={handleNext}>
+            മുന്നോട്ട്
+          </button>
+        )}
+        {currentStep === 'review' && !submitted && (
+          <div className="review-actions">
+            <button className="secondary" onClick={() => handleEdit('phone')}>Mobile</button>
+            <button className="secondary" onClick={() => handleEdit('name')}>Name</button>
+            <button className="secondary" onClick={() => handleEdit('address')}>Address</button>
+            <button className="secondary" onClick={() => handleEdit('photo')}>Photo</button>
+            <button className="primary" onClick={handleSubmit}>Submit</button>
           </div>
         )}
-
-        {step === Steps.HeadName && (
-          <div className="inputBar">
-            <input placeholder="വീട്ടുമേധാവിയുടെ പേര് (Head of Household)" value={headName} onChange={(e) => setHeadName(e.target.value)} />
-            <button onClick={() => handleNext(headName)}>Next</button>
-            {error && <div className="error">{error}</div>}
-          </div>
-        )}
-
-        {step === Steps.Address && (
-          <div className="inputBar" style={{ gridTemplateColumns: '1fr' }}>
-            <textarea rows={3} placeholder="വിലാസം" value={address} onChange={(e) => setAddress(e.target.value)} />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button onClick={() => handleNext(address)}>Next</button>
-            </div>
-            {error && <div className="error">{error}</div>}
-          </div>
-        )}
-
-        {step === Steps.Location && (
-          <div className="inputBar" style={{ gridTemplateColumns: '1fr auto' }}>
-            <div className="hint">ലൊക്കേഷന്‍ അനുവദിക്കാമോ? (ഓപ്ഷണല്‍)</div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button onClick={requestLocation}>Allow</button>
-              <button onClick={() => { pushBot('സ്കിപ്പ് ചെയ്തു'); setStep(Steps.Photo); pushBot('ദയവായി ഫോട്ടോ അപ്ലോഡ് ചെയ്യുക അല്ലെങ്കിൽ ക്യാമറ ഉപയോഗിക്കുക (അനിവാര്യമാണ്).') }}>Skip</button>
-            </div>
-          </div>
-        )}
-
-        {step === Steps.Photo && (
-          <div className="inputBar" style={{ gridTemplateColumns: '1fr' }}>
-            <input type="file" accept="image/*" capture="environment" onChange={(e) => onPhotoSelected(e.target.files?.[0])} />
-            {photoPreview && <img className="photoPreview" src={photoPreview} alt="preview" />}
-            <div className="hint">ഫോട്ടോ ആവശ്യമാണ്</div>
-            {photoFile && <button onClick={() => { pushBot('സമര്‍പ്പിക്കുന്നതിന് മുമ്പ് പരിശോധിക്കുക'); setStep(Steps.Review) }}>Continue</button>}
-            {error && <div className="error">{error}</div>}
-          </div>
-        )}
-
-        {step === Steps.Review && (
-          <div className="review">
-            <div className="reviewRow"><div>ഫോണ്‍: {phone}</div><button onClick={() => edit('phone')}>Edit</button></div>
-            <div className="reviewRow"><div>വീട്ടുമേധാവിയുടെ പേര്: {headName}</div><button onClick={() => edit('head')}>Edit</button></div>
-            <div className="reviewRow"><div>വിലാസം: {address}</div><button onClick={() => edit('address')}>Edit</button></div>
-            <div className="reviewRow"><div>ലൊക്കേഷന്‍: {coords ? `${coords.latitude.toFixed(5)}, ${coords.longitude.toFixed(5)}` : 'സ്കിപ്പ്'}</div></div>
-            <div className="reviewRow"><div>ഫോട്ടോ:</div>{photoPreview && <img className="photoPreview" src={photoPreview} alt="preview" />}{!photoPreview && <span>Missing</span>}<button onClick={() => edit('photo')}>Edit</button></div>
-            <button disabled={loading} onClick={handleSubmit}>{loading ? 'Submitting…' : 'Submit'}</button>
-            {error && <div className="error">{error}</div>}
-          </div>
-        )}
-
-        {step === Steps.Done && (
-          <div className="bubble bot">നന്ദി. നിങ്ങളുടെ വിവരങ്ങള്‍ സ്വീകരിച്ചു.</div>
-        )}
-      </div>
+      </footer>
+      <IosGuide open={showIosGuide} onClose={() => setShowIosGuide(false)} />
     </div>
   )
+}
+
+const prompts = {
+  name: 'പേര് നൽകുക (മലയാളം/English).',
+  address: 'വിലാസം നൽകുക.',
+  photo: 'ഫോട്ടോ അപ്ലോഡ് ചെയ്യുക അല്ലെങ്കിൽ ക്യാമറയിൽ നിന്ന് എടുക്കുക.',
+  review: 'സമർപ്പിക്കുന്നതിന് മുൻപ് വിശദാംശങ്ങൾ പരിശോധിക്കുക.'
+}
+
+function CurrentInput({ step, form, setForm, setMessages }) {
+  if (step === 'phone') {
+    return (
+      <div className="input-row">
+        <input
+          inputMode="numeric"
+          pattern="[0-9]*"
+          placeholder="10 അക്ക മൊബൈൽ നമ്പർ"
+          value={form.phone}
+          onChange={e => {
+            const digits = e.target.value.replace(/\D/g, '').slice(0, 10)
+            setForm(f => ({ ...f, phone: digits }))
+            if (/^\d{10}$/.test(digits)) setMessages(prev => [...prev, { role: 'user', text: digits }])
+          }}
+        />
+      </div>
+    )
+  }
+  if (step === 'name') {
+    return (
+      <div className="input-row">
+        <input
+          placeholder="പേര് / Name"
+          value={form.name}
+          onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
+        />
+      </div>
+    )
+  }
+  if (step === 'address') {
+    return (
+      <div className="input-row">
+        <textarea
+          placeholder="വിലാസം / Address"
+          rows={3}
+          value={form.address}
+          onChange={e => setForm(f => ({ ...f, address: e.target.value }))}
+        />
+      </div>
+    )
+  }
+  if (step === 'photo') {
+    return (
+      <div className="input-row">
+        <input
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={async e => {
+            const file = e.target.files?.[0]
+            if (file) {
+              if (file.size > 5 * 1024 * 1024) {
+                const compressed = await compressImage(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.8 })
+                setForm(f => ({ ...f, photo: compressed }))
+              } else {
+                setForm(f => ({ ...f, photo: file }))
+              }
+            }
+          }}
+        />
+        {form.photo && <div className="hint">{form.photo.name}</div>}
+      </div>
+    )
+  }
+  if (step === 'review') {
+    return (
+      <div className="review">
+        <div className="review-item"><strong>Mobile:</strong> {form.phone}</div>
+        <div className="review-item"><strong>Name:</strong> {form.name}</div>
+        <div className="review-item"><strong>Address:</strong> {form.address}</div>
+        {form.photo && (
+          <div className="review-item"><strong>Photo:</strong> {form.photo.name}</div>
+        )}
+      </div>
+    )
+  }
+  return null
+}
+
+// Persistence and device helpers
+function ensureDeviceId() {
+  const existing = safeRead('mahal_device_id')
+  if (existing) return existing
+  const id = cryptoRandomId()
+  safeWrite('mahal_device_id', id)
+  return id
+}
+
+function cryptoRandomId() {
+  if (crypto && crypto.randomUUID) return crypto.randomUUID()
+  const arr = new Uint8Array(16)
+  if (crypto && crypto.getRandomValues) crypto.getRandomValues(arr)
+  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+function safeRead(key) {
+  try {
+    const v = localStorage.getItem(key)
+    return v ? JSON.parse(v) : null
+  } catch {
+    return null
+  }
+}
+
+function safeWrite(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
 }
 
 

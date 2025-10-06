@@ -1,0 +1,5 @@
+# Edge Function configuration
+# Allow anonymous access for static file hosting
+verify_jwt = false
+import_map = ""
+

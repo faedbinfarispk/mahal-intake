@@ -1,66 +1,47 @@
--- Run this in Supabase SQL editor for project ivzpadontddelxulgvtm
-
--- 1) Enable required extensions
-create extension if not exists "uuid-ossp";
-
--- 2) Create submissions table
+-- Updated schema WITHOUT location fields
+-- Table
 create table if not exists public.submissions (
-  id uuid primary key default uuid_generate_v4(),
-  phone text not null,
-  head_of_household_name text not null,
+  id uuid primary key default gen_random_uuid(),
+  phone_number text not null,
+  name text not null,
   address text not null,
-  latitude numeric null,
-  longitude numeric null,
-  photo_url text not null,
-  device_id text null,
-  ref text null,
+  photo_url text,
+  device_id text not null,
   created_at timestamptz not null default now()
 );
 
--- 3) One-time rule: unique by phone
-create unique index if not exists submissions_phone_key on public.submissions (phone);
+-- Basic data sanity
+alter table public.submissions
+  add constraint phone_number_digits check (phone_number ~ '^[0-9]{10}$');
 
--- 4) Enable RLS and add policies: insert-only for anon, no select/update/delete
+-- Uniqueness: One per device
+create unique index if not exists submissions_device_unique on public.submissions(device_id);
+
+-- Optional: One per phone number
+-- create unique index if not exists submissions_phone_unique on public.submissions(phone_number);
+
+-- Helpful indexes
+create index if not exists submissions_created_at_idx on public.submissions(created_at desc);
+create index if not exists submissions_phone_idx on public.submissions(phone_number);
+
+-- Enable RLS
 alter table public.submissions enable row level security;
 
-drop policy if exists "anon can insert submissions" on public.submissions;
+-- Allow inserts from anon
 create policy "anon can insert submissions"
-  on public.submissions for insert
-  to anon
-  with check (
-    -- Basic server-side guards
-    char_length(regexp_replace(phone, '[^0-9]', '', 'g')) = 10 and
-    photo_url is not null and
-    head_of_household_name is not null and
-    address is not null
-  );
+on public.submissions
+for insert
+to anon
+with check (true);
 
--- Explicitly block other operations (RLS denies by default if no policy)
+-- Storage policies for photos bucket
+create policy "anon can upload to photos"
+on storage.objects for insert
+to anon
+with check ( bucket_id = 'photos' );
 
--- Create bucket with compatible columns only
-insert into storage.buckets (id, name)
-select 'photos', 'photos'
-where not exists (
-  select 1 from storage.buckets where id = 'photos'
-);
-
--- 6) Storage policies for the photos bucket
--- Allow anyone to read photos (public bucket)
-drop policy if exists "public can read photos" on storage.objects;
-create policy "public can read photos"
-  on storage.objects for select
-  to public
-  using (bucket_id = 'photos');
-
--- Allow anon to upload images to photos bucket
-drop policy if exists "anon can upload photos" on storage.objects;
-create policy "anon can upload photos"
-  on storage.objects for insert
-  to anon
-  with check (
-    bucket_id = 'photos'
-  );
-
--- Optionally, restrict delete/update (none by default)
-
+create policy "anon can read photos"
+on storage.objects for select
+to anon
+using ( bucket_id = 'photos' );
 
